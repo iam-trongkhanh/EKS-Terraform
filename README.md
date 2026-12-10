@@ -35,7 +35,11 @@ The layout makes the dependencies between AWS pieces visible:
 ### 2. **Private Networking by Default**
 
 - **Rationale**: Keep worker nodes off public IPs
-- **Implementation**: Nodes run in private subnets; control plane has controlled access
+- **Implementation**: Nodes run in private subnets. The EKS API has both a private and a public
+  endpoint (`modules/eks/main.tf`, `vpc_config`). `public_access_cidrs` is not set, so the public
+  endpoint accepts the AWS default range `0.0.0.0/0`; Kubernetes authentication and authorization
+  still apply. `eks_allowed_security_group_ids` adds one HTTPS (443) rule to the cluster security
+  group, for the first group in the list only.
 - **NAT Gateway**: Enabled by default for internet access (cost: ~$32/month per gateway)
 - **Optimization**: Option to use single NAT Gateway across AZs for cost savings (reduces HA)
 
@@ -54,16 +58,19 @@ The layout makes the dependencies between AWS pieces visible:
 
 ### 5. **OIDC Provider Enabled (IRSA-Ready)**
 
-- **Rationale**: IAM Roles for Service Accounts enables secure AWS service access from pods
-- **Usage**: Service accounts can assume IAM roles without storing credentials
-- **Implementation**: OIDC provider automatically created and configured
+- **Rationale**: IAM Roles for Service Accounts lets a pod's service account assume an IAM role
+  without stored credentials
+- **Implementation**: The root module sets `enable_irsa = true`, so `modules/eks` creates the IAM
+  OIDC provider and the root module outputs `cluster_oidc_provider_arn`
+- **Not yet**: No IAM role in this repository trusts the provider. The VPC CNI policy is attached
+  to the node role (`modules/iam/main.tf`); moving it to an IRSA role for `aws-node` is the next
+  change to review
 
 ### 6. **EKS Version Selection**
 
-- **Version**: 1.28 (default)
-- **Rationale**: Stable, widely-adopted version with modern Kubernetes features
-- **TODO**: Verify this version is supported in your AWS region
-- **Note**: AWS supports 1-2 minor versions behind current
+- **Version**: `eks_version` defaults to `"1.28"`
+- **Action**: Check the Amazon EKS Kubernetes version calendar before `terraform plan`; pick a
+  version that is still offered for new clusters in your region
 
 ### 7. **KMS Encryption**
 
@@ -73,22 +80,27 @@ The layout makes the dependencies between AWS pieces visible:
 
 ### 8. **aws-auth ConfigMap Management**
 
-- **Default**: Terraform manages it (`manage_aws_auth_configmap = true`)
-- **Alternative**: Set to `false` if platform team manages manually or via GitOps
+- **Current state**: Terraform does not manage `aws-auth` in this version.
+  `manage_aws_auth_configmap` defaults to `false`, and the `kubernetes_config_map_v1_data.aws_auth`
+  resource (`main.tf`) and the Kubernetes provider (`providers.tf`) are commented out. The note in
+  `main.tf` leaves the node group role mapping to EKS
+- **To enable**: Uncomment the resource and the provider, then set the variable to `true` after
+  the cluster exists (its description in `variables.tf` says the same)
 - **Rationale**: Explicit decision point to avoid conflicts
 
 ### 9. **Jenkins Authentication Model**
 
-- **Method**: IAM role-based authentication via aws-auth ConfigMap
+- **Method (planned)**: IAM role-based authentication via the aws-auth ConfigMap. The Jenkins
+  role mapping is part of the commented-out aws-auth resource, so this code does not create it
 - **Assumption**: Jenkins assumes an IAM role that is granted cluster access
 - **TODO**: Provide Jenkins IAM role ARN in variables
 - **Note**: Jenkins must have permissions to assume the role and generate kubeconfig
 
-### 10. **No Assumptions Made**
+### 10. **Defaults Are Lab Values**
 
-- All uncertain values are marked with explicit TODO placeholders
-- No hardcoded secrets or credentials
-- No silent defaults for critical values
+- Every root variable in `variables.tf` has a default (`ap-southeast-2`, a `10.0.0.0/16` VPC,
+  `t3.small` nodes); review them before `terraform plan` (see Inputs to Review)
+- No access keys or passwords in the code; the cluster and node groups use IAM roles
 
 ---
 
@@ -97,7 +109,7 @@ The layout makes the dependencies between AWS pieces visible:
 ```
 .
 ├── main.tf                    # Root module - orchestrates all resources
-├── variables.tf               # Input variables with TODO placeholders
+├── variables.tf               # Input variables with lab defaults
 ├── outputs.tf                 # Cluster and resource outputs
 ├── locals.tf                  # Local values and computed variables
 ├── versions.tf                # Terraform and provider version constraints
@@ -126,138 +138,73 @@ The layout makes the dependencies between AWS pieces visible:
 
 ---
 
-## Required Values to Fill Before Apply
+## Inputs to Review Before `terraform plan`
 
-### Critical Configuration (MUST be provided)
+Every root variable has a default in `variables.tf`; none of them are placeholders. Check these
+first:
 
-1. **AWS Region**
+| Variable | Default | Check |
+|---|---|---|
+| `aws_region` | `"ap-southeast-2"` | The region you will plan in |
+| `cluster_name` | `"eks-cluster"` | Unique in your account and region |
+| `project_name`, `environment` | `"eks-platform"`, `"dev"` | Used in resource names and tags (`locals.tf`) |
+| `eks_version` | `"1.28"` | Still offered for new clusters (Architecture Decisions, 6) |
+| `vpc_cidr` | `"10.0.0.0/16"` | No overlap with networks you peer or connect to |
+| `availability_zones` | `ap-southeast-2a`, `ap-southeast-2b` | Exist in `aws_region`; one subnet CIDR per zone in each list below |
+| `private_subnet_cidrs` | `10.0.1.0/24`, `10.0.2.0/24` | Inside `vpc_cidr` |
+| `public_subnet_cidrs` | `10.0.101.0/24`, `10.0.102.0/24` | Created when `enable_public_subnets = true`; the NAT gateways need them |
+| `node_group_instance_types` | `["t3.small"]` | Enough memory for the pods you plan to run |
+| `node_group_min_size`, `_desired_size`, `_max_size` | `1`, `2`, `5` | Your cost ceiling |
+| `jenkins_iam_role_arn` | `""` | Read only by the commented-out aws-auth resource and an output message |
+| `eks_allowed_security_group_ids` | `[]` | Only the first group in the list gets the 443 rule |
 
-   - Variable: `aws_region`
-   - Current: `________REPLACE_WITH_AWS_REGION________`
-   - Example: `"us-east-1"`
+### Backend (`backend.tf`)
 
-2. **EKS Cluster Name**
-
-   - Variable: `cluster_name`
-   - Current: `________REPLACE_WITH_EKS_CLUSTER_NAME________`
-   - Example: `"production-eks-cluster"`
-   - Note: Must be unique within AWS account/region
-
-3. **EKS Version**
-
-   - Variable: `eks_version`
-   - Current: `"1.28"`
-   - Action: Verify this version is supported in your region
-   - Command to check: `aws eks describe-addon-versions --kubernetes-version 1.28 --region <region>`
-
-4. **VPC CIDR Block**
-
-   - Variable: `vpc_cidr`
-   - Current: `________REPLACE_WITH_VPC_CIDR_BLOCK________`
-   - Example: `"10.0.0.0/16"`
-   - Note: Ensure it doesn't conflict with existing networks (VPN, on-premises, etc.)
-
-5. **Availability Zones**
-
-   - Variable: `availability_zones`
-   - Current: `["________REPLACE_WITH_AZ_1________", ...]`
-   - Example: `["us-east-1a", "us-east-1b", "us-east-1c"]`
-   - Action: Verify these AZs exist in your region
-
-6. **Private Subnet CIDRs**
-
-   - Variable: `private_subnet_cidrs`
-   - Current: `["________REPLACE_WITH_PRIVATE_SUBNET_1_CIDR________", ...]`
-   - Example: `["10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24"]`
-   - Note: Must be within VPC CIDR, non-overlapping
-
-7. **Public Subnet CIDRs** (if `enable_public_subnets = true`)
-
-   - Variable: `public_subnet_cidrs`
-   - Example: `["10.0.101.0/24", "10.0.102.0/24", "10.0.103.0/24"]`
-
-8. **Node Group Instance Types**
-
-   - Variable: `node_group_instance_types`
-   - Current: `["________REPLACE_WITH_NODE_INSTANCE_TYPE________"]`
-   - Example: `["t3.large"]` or `["m5.large", "m5.xlarge"]`
-   - Considerations:
-     - CPU/memory requirements
-     - Cost optimization
-     - Workload characteristics
-
-9. **Node Scaling Configuration**
-
-   - Variables: `node_group_min_size`, `node_group_desired_size`, `node_group_max_size`
-   - Current defaults: `1`, `2`, `5`
-   - Action: Adjust based on workload requirements and cost constraints
-
-10. **Jenkins IAM Role ARN**
-
-    - Variable: `jenkins_iam_role_arn`
-    - Current: `________REPLACE_WITH_JENKINS_IAM_ROLE_ARN________`
-    - Example: `"arn:aws:iam::123456789012:role/jenkins-eks-access"`
-    - Note: This role must have permissions to assume node group role or use `eks:DescribeCluster`
-
-11. **Environment Name**
-    - Variable: `environment`
-    - Current: `________REPLACE_WITH_ENVIRONMENT_NAME________`
-    - Example: `"prod"`, `"staging"`, `"dev"`
-
-### Backend Configuration (MUST be configured before first `terraform init`)
-
-1. **S3 Bucket for State**
-
-   - File: `backend.tf`
-   - Replace: `________REPLACE_WITH_S3_BUCKET_NAME_FOR_TERRAFORM_STATE________`
-   - Action: Create bucket before initializing Terraform
-
-2. **DynamoDB Table for Locking**
-
-   - File: `backend.tf`
-   - Replace: `________REPLACE_WITH_DYNAMODB_TABLE_NAME_FOR_LOCKING________`
-   - Action: Create table before initializing Terraform
-
-3. **Backend Region**
-   - File: `backend.tf`
-   - Replace: `________REPLACE_WITH_AWS_REGION_FOR_BACKEND________`
-
-See `backend.tf` comments for creation commands.
+`backend.tf` points at an S3 bucket and a DynamoDB lock table in `ap-southeast-2`
+(key `dev/eks/terraform.tfstate`, `encrypt = true`). This repository does not create them.
+Replace the bucket and table names with ones you own, and create them before the first
+`terraform init`.
 
 ---
 
 ## Security & Operations Notes
 
-### Why This Setup is Safe
+### What the Code Sets, and What It Leaves Open
 
-1. **No Hardcoded Credentials**
+1. **Credentials**
 
-   - All authentication uses IAM roles
-   - Secrets are managed via AWS Secrets Manager or Kubernetes secrets
+   - No access keys or passwords in the code; the cluster and node groups use IAM roles
+   - Kubernetes Secrets are encrypted with a customer-managed KMS key. There is no AWS Secrets
+     Manager integration in this repository
 
-2. **Least-Privilege IAM**
+2. **IAM Roles**
 
-   - Separate roles for cluster and node groups
-   - Node groups have minimal required permissions
+   - Separate roles for the cluster and the node groups (`modules/iam/main.tf`)
+   - The node role carries the AWS managed worker node, VPC CNI and ECR read-only policies. The
+     EBS CSI driver attachment is commented out
 
-3. **Private Networking**
+3. **Networking**
 
-   - Nodes in private subnets (no direct internet exposure)
-   - Control plane endpoints can be restricted via `endpoint_public_access_cidrs`
+   - Nodes run in private subnets with no public IPs; with NAT enabled (the default), outbound
+     traffic goes through a NAT gateway
+   - Both API endpoints are on and `public_access_cidrs` is not set, so the public endpoint is
+     open to `0.0.0.0/0` (Architecture Decisions, 2). Restricting it is a change to review
 
 4. **Encryption at Rest**
 
-   - KMS encryption for secrets
-   - EBS volumes encrypted by default (if EBS CSI driver used)
+   - Kubernetes Secrets: KMS key with rotation on and a 30-day deletion window
+   - Node volumes: this repository does not configure EBS encryption
 
-5. **Audit Trail**
+5. **Logs**
 
-   - CloudWatch logs for all control plane activities
-   - AWS CloudTrail for API calls
+   - Control-plane logs (api, audit, authenticator, controllerManager, scheduler) go to a
+     CloudWatch log group with 7-day retention, created before the cluster
+   - This repository does not configure CloudTrail
 
 6. **No Auto-Apply**
-   - `terraform apply` must be executed manually
-   - No automatic destruction enabled
+   - The Jenkinsfile runs `terraform apply` only when `RUN_APPLY` is set and a person approves the
+     input step
+   - The Jenkinsfile has no destroy stage
 
 ### What Must Be Reviewed Before Production
 
@@ -326,14 +273,17 @@ See `backend.tf` comments for creation commands.
 
 ### Overview
 
-Jenkins authenticates to the EKS cluster using **IAM role-based authentication** via the `aws-auth` ConfigMap.
+The planned model: Jenkins authenticates to the EKS cluster using **IAM role-based
+authentication** via the `aws-auth` ConfigMap. The mapping is commented out in `main.tf`, so this
+version of the code does not grant Jenkins cluster access.
 
-### Implementation
+### Design
 
 1. **Jenkins IAM Role**
 
    - Jenkins assumes an IAM role (provided via `jenkins_iam_role_arn` variable)
-   - This role is granted `system:masters` group in aws-auth ConfigMap
+   - The commented-out mapping would put this role in the `system:masters` group (cluster admin);
+     review that scope before enabling it
 
 2. **Kubeconfig Generation**
 
@@ -361,11 +311,13 @@ Jenkins authenticates to the EKS cluster using **IAM role-based authentication**
 
 ### Current Configuration
 
-- **Default**: `manage_aws_auth_configmap = true` (Terraform manages it)
+- **Default**: `manage_aws_auth_configmap = false`, and the aws-auth resource and the Kubernetes
+  provider are commented out, so Terraform does not manage the ConfigMap today
+  (Architecture Decisions, 8)
 
 ### Decision Points
 
-#### Option 1: Terraform Manages (Current Default)
+#### Option 1: Terraform Manages (Written, Commented Out)
 
 - **Pros**: Infrastructure as Code, versioned, auditable
 - **Cons**: Manual changes outside Terraform can cause drift
@@ -385,9 +337,10 @@ Jenkins authenticates to the EKS cluster using **IAM role-based authentication**
 
 ### Recommendation
 
-- **Initial Setup**: Use Terraform (`manage_aws_auth_configmap = true`)
+- **To use Option 1**: Create the cluster first, uncomment the aws-auth resource and the
+  Kubernetes provider, then set `manage_aws_auth_configmap = true`
 - **Long-term**: Consider migrating to GitOps if your organization uses it
-- **Action**: Set `manage_aws_auth_configmap = false` in `variables.tf` if you choose manual or GitOps management
+- **Manual or GitOps management**: Keep the variable `false` and the resource commented out
 
 ---
 
@@ -402,7 +355,8 @@ Jenkins authenticates to the EKS cluster using **IAM role-based authentication**
 
 ### Initial Setup
 
-1. **Fill all TODO placeholders** in `variables.tf` and `backend.tf`
+1. **Review the defaults** in `variables.tf` and the bucket and table names in `backend.tf`
+   (see Inputs to Review Before `terraform plan`)
 
 2. **Create backend resources**:
 
